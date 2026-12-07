@@ -43,6 +43,15 @@ public class DisplayLayerVideo extends DisplayLayerSimple {
     private static final int MAX_FAILED_GRABS = 5;
     private static final int FRAME_BUFFER_POOL_SIZE = 24;
     private static final int FRAME_BUFFER_SIZE = 1 * 1024 * 1024;
+    /**
+     * Max frames the decode thread may run ahead of the render thread. Matches
+     * the buffer pool depth: deep enough (~0.8s at 30fps) to keep the OpenAL
+     * sink fed through decode/render jitter on slow machines, while still
+     * bounding direct-memory growth for oversized (&gt;1MiB) frames, which
+     * allocate fresh buffers instead of consuming pool slots and would
+     * otherwise pile up unbounded. (8 was too shallow — audio underruns.)
+     */
+    private static final int MAX_PENDING_FRAMES = FRAME_BUFFER_POOL_SIZE;
 
     /**
      * Dedicated daemon thread for closing native decode sessions. nClose can
@@ -774,6 +783,16 @@ public class DisplayLayerVideo extends DisplayLayerSimple {
     private void backgroundDecodeLoop(int epoch) {
         try {
             while (!this.destroyed && !this.decodeFinished && epoch == this.decodeEpoch.get()) {
+                // Throttle: wait if too many frames are pending. Without this the
+                // decoder runs ahead of the render thread and grows the direct
+                // buffer queue unboundedly (oversized frames don't consume pool
+                // slots, so the pool alone doesn't bound them).
+                while (!this.destroyed && !this.decodeFinished
+                        && epoch == this.decodeEpoch.get() && this.pendingVideoFrames.size() >= MAX_PENDING_FRAMES) {
+                    Thread.sleep(10);
+                }
+                if (this.destroyed || this.decodeFinished || epoch != this.decodeEpoch.get()) break;
+
                 ByteBuffer buf = this.bufferPool.poll(100, TimeUnit.MILLISECONDS);
                 if (buf == null) {
                     continue;
