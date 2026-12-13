@@ -73,6 +73,13 @@ public class DisplayBlockEntity extends BlockEntity {
     private boolean requiresOp = false;
     private boolean playbackPaused = false;
 
+    /** Minimum interval between {@link #resetSourceUri()} calls. The renderer
+     * calls it every frame while a layer is lost; without this cooldown a
+     * persistently failing display re-fetches YouTube playlists and rebuilds
+     * its layer in a tight loop, hitching the render thread. */
+    private static final long SOURCE_URI_RESET_COOLDOWN_NS = 10L * 1_000_000_000L;
+    private long lastSourceUriResetNanos = Long.MIN_VALUE;
+
     protected DisplayBlockEntity(net.minecraft.block.entity.BlockEntityType<? extends DisplayBlockEntity> type, BlockPos pos, BlockState state) {
         super(type, pos, state);
     }
@@ -102,6 +109,12 @@ public class DisplayBlockEntity extends BlockEntity {
      * update the URI on next render.
      */
     public void resetSourceUri() {
+        long now = System.nanoTime();
+        if (this.lastSourceUriResetNanos != Long.MIN_VALUE
+                && now - this.lastSourceUriResetNanos < SOURCE_URI_RESET_COOLDOWN_NS) {
+            return;
+        }
+        this.lastSourceUriResetNanos = now;
         this.source.resetUri();
         this.markRenderDataSourceDirty();
     }

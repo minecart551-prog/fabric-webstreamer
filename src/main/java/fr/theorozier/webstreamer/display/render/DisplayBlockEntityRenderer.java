@@ -313,10 +313,11 @@ public class DisplayBlockEntityRenderer implements BlockEntityRenderer<DisplayBl
                 }
 
                 if (layer.isLost()) {
-                    // Reset the URI to re-fetch on next render cycle.
-                    // The YoutubeClient.failedVideoIds cache ensures that permanently
-                    // unavailable videos (VIDEO_UNAVAILABLE, NOT_FOUND) are rejected
-                    // immediately with no HTTP request, so this is safe to call every frame.
+                    // Reset the URI to re-fetch on next render cycle (e.g. a
+                    // fresh signed URL). resetSourceUri() is cooldown-guarded
+                    // (DisplayBlockEntity), so calling it every frame here
+                    // does not re-fetch/rebuild in a tight loop while the
+                    // failure persists.
                     entity.resetSourceUri();
                     matrices.pop();
                     return;

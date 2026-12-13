@@ -167,6 +167,11 @@ public class YoutubeClient {
         // Extract video ID from URL if necessary
         String videoId = extractVideoId(videoIdOrUrl);
         
+        // Cache checks under the lock, but NEVER fetch while holding it:
+        // fetchPlaylist does blocking HTTP (15s timeout per Innertube client),
+        // and forgetPlaylist (same lock) is called from the render thread —
+        // holding the lock across the fetch froze rendering for seconds and
+        // showed up in Spark as native futex time in forgetPlaylist.
         synchronized (this.cache) {
             // Check success cache first
             Playlist cached = this.cache.get(videoId);
@@ -178,22 +183,26 @@ public class YoutubeClient {
                 WebStreamerMod.LOGGER.debug("Video {} is cached as failed, skipping re-fetch", videoId);
                 throw new YoutubeException(YoutubeExceptionType.VIDEO_UNAVAILABLE);
             }
-            try {
-                Playlist playlist = this.fetchPlaylist(videoId);
+        }
+        try {
+            Playlist playlist = this.fetchPlaylist(videoId);
+            synchronized (this.cache) {
                 this.cache.put(videoId, playlist);
-                return playlist;
-            } catch (YoutubeException e) {
-                // Cache permanent failures (VIDEO_UNAVAILABLE, VIDEO_NOT_FOUND, INVALID_VIDEO_ID)
-                // so we don't hammer YouTube on every render frame.
-                if (e.getExceptionType() == YoutubeExceptionType.VIDEO_UNAVAILABLE ||
-                    e.getExceptionType() == YoutubeExceptionType.VIDEO_NOT_FOUND ||
-                    e.getExceptionType() == YoutubeExceptionType.INVALID_VIDEO_ID) {
+            }
+            return playlist;
+        } catch (YoutubeException e) {
+            // Cache permanent failures (VIDEO_UNAVAILABLE, VIDEO_NOT_FOUND, INVALID_VIDEO_ID)
+            // so we don't hammer YouTube on every render frame.
+            if (e.getExceptionType() == YoutubeExceptionType.VIDEO_UNAVAILABLE ||
+                e.getExceptionType() == YoutubeExceptionType.VIDEO_NOT_FOUND ||
+                e.getExceptionType() == YoutubeExceptionType.INVALID_VIDEO_ID) {
+                synchronized (this.cache) {
                     this.failedVideoIds.add(videoId);
                 }
-                throw e;
-            } catch (Exception e) {
-                throw new YoutubeException(YoutubeExceptionType.FETCH_FAILED, e);
             }
+            throw e;
+        } catch (Exception e) {
+            throw new YoutubeException(YoutubeExceptionType.FETCH_FAILED, e);
         }
     }
 

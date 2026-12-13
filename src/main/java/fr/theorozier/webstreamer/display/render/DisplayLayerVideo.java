@@ -1287,7 +1287,10 @@ public class DisplayLayerVideo extends DisplayLayerSimple {
 
         if (this.grabberFailed) {
             if (!this.grabberFailureLogged) {
-                WebStreamerMod.LOGGER.info(makeLog("Grabber failed, stopping audio."));
+                // Per-retry state (this layer may log several times while a
+                // persistently failing display cycles): debug only, like the
+                // other per-attempt failure logs.
+                WebStreamerConfig.debugLog(makeLog("Grabber failed, stopping audio."));
                 this.grabberFailureLogged = true;
             }
             this.audioSource.stop();
