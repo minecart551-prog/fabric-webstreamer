@@ -6,6 +6,7 @@ import fr.theorozier.webstreamer.WebStreamerMod;
 import fr.theorozier.webstreamer.util.WebStreamerConfig;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.file.DirectoryStream;
@@ -124,14 +125,57 @@ public class WebStreamerHttpServer {
 
             String mimeType = getMimeType(path);
             long fileSize = Files.size(filePath);
+            boolean headOnly = "HEAD".equalsIgnoreCase(exchange.getRequestMethod());
+
+            // HTTP Range support is required for video playback: FFmpeg's
+            // HTTP demuxer seeks (e.g. to read the MP4 moov atom at the end
+            // of a non-faststart file) via Range requests, and fails to open
+            // the input entirely when the server answers 200 with the whole
+            // body (verified with JavaCV/FFmpeg 6.1). GIF/image loaders
+            // download whole files and never noticed.
+            long[] range = parseRange(exchange.getRequestHeaders().getFirst("Range"), fileSize);
+            if (range != null && range[0] < 0) {
+                // A syntactically valid Range that cannot be satisfied.
+                exchange.getResponseHeaders().set("Content-Range", "bytes */" + fileSize);
+                exchange.getResponseHeaders().set("Accept-Ranges", "bytes");
+                exchange.sendResponseHeaders(416, -1);
+                exchange.close();
+                return;
+            }
+
+            long start = range != null ? range[0] : 0;
+            long end = range != null ? range[1] : fileSize - 1;
+            long length = Math.max(0, end - start + 1);
+            int status = range != null ? 206 : 200;
 
             exchange.getResponseHeaders().set("Content-Type", mimeType);
-            exchange.getResponseHeaders().set("Content-Length", String.valueOf(fileSize));
+            exchange.getResponseHeaders().set("Content-Length", String.valueOf(length));
+            exchange.getResponseHeaders().set("Accept-Ranges", "bytes");
             exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-            exchange.sendResponseHeaders(200, fileSize);
+            if (range != null) {
+                exchange.getResponseHeaders().set("Content-Range",
+                        "bytes " + start + "-" + end + "/" + fileSize);
+            }
+            exchange.sendResponseHeaders(status, length);
 
-            try (OutputStream os = exchange.getResponseBody()) {
-                Files.copy(filePath, os);
+            if (headOnly || length == 0) {
+                exchange.close();
+                return;
+            }
+
+            try (OutputStream os = exchange.getResponseBody();
+                 InputStream in = Files.newInputStream(filePath)) {
+                in.skipNBytes(start);
+                byte[] buf = new byte[64 * 1024];
+                long remaining = length;
+                while (remaining > 0) {
+                    int n = in.read(buf, 0, (int) Math.min(buf.length, remaining));
+                    if (n == -1) {
+                        break;
+                    }
+                    os.write(buf, 0, n);
+                    remaining -= n;
+                }
             }
         } catch (Exception e) {
             WebStreamerConfig.debugWarn("[Server] HTTP request failed: {}", e.getMessage());
@@ -165,6 +209,57 @@ public class WebStreamerHttpServer {
             return null;
         }
         return path;
+    }
+
+    /**
+     * Parse a single HTTP {@code Range} header against the file size.
+     *
+     * @return {@code [start, end]} inclusive for a satisfiable range,
+     *         {@code [-1, -1]} for a syntactically valid but unsatisfiable
+     *         range (caller serves 416), or {@code null} when the header is
+     *         absent/unparseable/multi-range (caller ignores it and serves
+     *         the full body, which RFC 9110 permits).
+     */
+    static long[] parseRange(String header, long fileSize) {
+        if (header == null || header.isBlank() || fileSize <= 0) {
+            return header != null && !header.isBlank() ? new long[] {-1, -1} : null;
+        }
+        String value = header.trim();
+        if (!value.startsWith("bytes=")) {
+            return null;
+        }
+        String spec = value.substring("bytes=".length()).trim();
+        if (spec.contains(",")) {
+            return null; // multiple ranges: ignore the header
+        }
+        int dash = spec.indexOf('-');
+        if (dash < 0) {
+            return null;
+        }
+        String startPart = spec.substring(0, dash).trim();
+        String endPart = spec.substring(dash + 1).trim();
+        try {
+            if (startPart.isEmpty()) {
+                // Suffix range: last N bytes.
+                if (endPart.isEmpty()) {
+                    return null;
+                }
+                long suffix = Long.parseLong(endPart);
+                if (suffix <= 0) {
+                    return new long[] {-1, -1};
+                }
+                long start = Math.max(0, fileSize - suffix);
+                return new long[] {start, fileSize - 1};
+            }
+            long start = Long.parseLong(startPart);
+            long end = endPart.isEmpty() ? fileSize - 1 : Long.parseLong(endPart);
+            if (start < 0 || start > end || start >= fileSize) {
+                return new long[] {-1, -1};
+            }
+            return new long[] {start, Math.min(end, fileSize - 1)};
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private static String getMimeType(String path) {

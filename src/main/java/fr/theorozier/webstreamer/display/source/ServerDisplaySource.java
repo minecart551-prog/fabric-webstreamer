@@ -5,6 +5,7 @@ import fr.theorozier.webstreamer.WebStreamerMod;
 import fr.theorozier.webstreamer.display.DisplayNetworking;
 import fr.theorozier.webstreamer.playlist.Playlist;
 import fr.theorozier.webstreamer.playlist.PlaylistQuality;
+import fr.theorozier.webstreamer.server.ServerSourceRegistry;
 import fr.theorozier.webstreamer.util.WebStreamerConfig;
 import fr.theorozier.webstreamer.youtube.YoutubeClient;
 import net.minecraft.nbt.NbtCompound;
@@ -236,7 +237,10 @@ public class ServerDisplaySource extends DisplaySource {
 
         List<String> urls = DisplayNetworking.resolveServerSource(this.sourceName);
         if (urls == null) {
-            // The server broadcasts the sources on join/reload; nothing to resolve yet.
+            // Not in the broadcast cache: the JOIN broadcast may have raced
+            // registration, or the entry was added after it. Ask the server
+            // to re-send (throttled) instead of staying unresolved until rejoin.
+            DisplayNetworking.requestServerSourcesThrottled();
             return null;
         }
 
@@ -256,6 +260,9 @@ public class ServerDisplaySource extends DisplaySource {
 
         String url = this.pickedUrl;
         if (url == null) {
+            // Cached list is empty (e.g. broadcast while the HTTP file server
+            // was down, so local paths resolved to nothing): re-request.
+            DisplayNetworking.requestServerSourcesThrottled();
             return null;
         }
 
@@ -278,12 +285,52 @@ public class ServerDisplaySource extends DisplaySource {
         try {
             URI uri = URI.create(url);
             if (uri.getScheme() == null) {
-                // Defensive: never pass a scheme-less URI down to the render layers.
-                WebStreamerMod.LOGGER.warn("Server source '{}' produced a scheme-less URL '{}', ignoring", this.sourceName, url);
+                // Scheme-less entry (bare filename like "cyberrepair.png"
+                // broadcast by an older server build). The GUI shows these
+                // as "resolved" (raw list entry) but they are not playable
+                // URIs. In an integrated server we can serve the file right
+                // away via the local HTTP server; on a remote server, ask
+                // for a re-broadcast (updated servers send full http URLs)
+                // and keep retrying instead of passing the bad URI on.
+                URI local = localFileUri(url);
+                if (local != null) {
+                    return local;
+                }
+                WebStreamerConfig.debugWarn("Server source '{}' resolved to scheme-less URL '{}', requesting fresh broadcast",
+                        this.sourceName, url);
+                DisplayNetworking.requestServerSourcesThrottled();
                 return null;
             }
             return uri;
         } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Map a scheme-less local path to the integrated server's HTTP file
+     * server (same JVM only). Returns null on a remote dedicated server,
+     * where the correct host/port is only known via broadcast URLs.
+     */
+    private static URI localFileUri(String raw) {
+        fr.theorozier.webstreamer.server.WebStreamerHttpServer http =
+                ServerSourceRegistry.getHttpServer();
+        if (http == null || !http.isRunning()) {
+            return null;
+        }
+        String path = raw.startsWith("/") ? raw : "/" + raw;
+        try {
+            // Decode any existing escapes first so the URI constructor does
+            // not double-encode them (%20 -> %2520).
+            try {
+                String decoded = new URI(raw).getPath();
+                if (decoded != null && !decoded.isBlank()) {
+                    path = decoded.startsWith("/") ? decoded : "/" + decoded;
+                }
+            } catch (Exception ignored) {
+            }
+            return new URI("http", null, "localhost", http.getPort(), path, null, null);
+        } catch (Exception e) {
             return null;
         }
     }
@@ -347,6 +394,12 @@ public class ServerDisplaySource extends DisplaySource {
         URI uri = getUri();
         if (uri != null) {
             return "server:" + this.sourceName + " → " + uri;
+        }
+        if (DisplayNetworking.hasReceivedServerSourcesCache()) {
+            java.util.List<String> known = DisplayNetworking.getKnownServerSourceNames();
+            if (!known.isEmpty()) {
+                return "server:" + this.sourceName + " (not resolved; server has: " + String.join(", ", known) + ")";
+            }
         }
         return "server:" + this.sourceName + " (not resolved)";
     }

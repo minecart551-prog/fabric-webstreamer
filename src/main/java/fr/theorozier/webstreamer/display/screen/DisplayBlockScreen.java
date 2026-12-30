@@ -508,18 +508,45 @@ public class DisplayBlockScreen extends Screen {
             serverStatusText.setPosition(xHalf - 154, ySourceTop + 36);
             serverStatusText.setTextColor(0xA0A0A0);
             serverStatusText.alignLeft();
-            // Show current resolved status
+            // Show current resolved status. A non-empty broadcast list is
+            // not enough: scheme-less entries (bare filenames from older
+            // servers) look "resolved" here but cannot be played, which is
+            // exactly how displays ended up black with URI null. Distinguish
+            // waiting-for-broadcast / not-on-server / empty / scheme-less.
             if (!serverNameVal.isEmpty()) {
                 List<String> resolved = DisplayNetworking.resolveServerSource(serverNameVal);
+                String usableUrl = null;
+                String firstEntry = null;
                 if (resolved != null && !resolved.isEmpty()) {
+                    firstEntry = resolved.get(0);
+                    for (String entry : resolved) {
+                        try {
+                            if (entry != null && URI.create(entry).getScheme() != null) {
+                                usableUrl = entry;
+                                break;
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                if (usableUrl != null) {
                     String text = resolved.size() == 1
-                            ? "Resolved: " + resolved.get(0)
-                            : "Resolved: " + resolved.get(0) + " (+" + (resolved.size() - 1) + " more)";
+                            ? "Resolved: " + usableUrl
+                            : "Resolved: " + usableUrl + " (+" + (resolved.size() - 1) + " more)";
                     serverStatusText.setMessage(Text.literal(text));
                     serverStatusText.setTextColor(0x55FF55);
-                } else {
-                    serverStatusText.setMessage(Text.literal("Not yet resolved (will resolve at render time)"));
+                } else if (firstEntry != null) {
+                    serverStatusText.setMessage(Text.literal("Local file '" + firstEntry + "' has no server URL (reload server)"));
+                    serverStatusText.setTextColor(0xFFAA55);
+                } else if (!DisplayNetworking.hasReceivedServerSourcesCache()) {
+                    serverStatusText.setMessage(Text.literal("Waiting for server sources broadcast..."));
                     serverStatusText.setTextColor(0xA0A0A0);
+                } else if (DisplayNetworking.hasServerSourceName(serverNameVal)) {
+                    serverStatusText.setMessage(Text.literal("On server, but no playable URLs (HTTP server down?)"));
+                    serverStatusText.setTextColor(0xFFAA55);
+                } else {
+                    serverStatusText.setMessage(Text.literal("Not found on server (check sources.txt name)"));
+                    serverStatusText.setTextColor(0xFF6052);
                 }
             }
             this.addDrawableChild(serverStatusText);
@@ -892,6 +919,15 @@ public class DisplayBlockScreen extends Screen {
 
             String serverName = this.serverSourceNameField != null ? this.serverSourceNameField.getText() : "";
             if (serverName.isBlank()) {
+                this.showError(ERR_SERVER_NOT_FOUND_TEXT);
+                return false;
+            }
+            // Once a broadcast has been received, a missing name is a
+            // definite config error (typo/case or not yet added on the
+            // server) — fail here instead of saving a permanently black
+            // display that only retries resolution forever.
+            if (DisplayNetworking.hasReceivedServerSourcesCache()
+                    && !DisplayNetworking.hasServerSourceName(serverName)) {
                 this.showError(ERR_SERVER_NOT_FOUND_TEXT);
                 return false;
             }

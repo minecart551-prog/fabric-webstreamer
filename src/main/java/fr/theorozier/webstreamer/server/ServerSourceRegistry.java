@@ -308,14 +308,46 @@ public class ServerSourceRegistry {
     }
 
     private static String resolveUrl(String raw, String name) {
-        if (raw.startsWith("/")) {
+        // Local files: "/path/file.mp4" and bare relative filenames like
+        // "cyberrepair.png" are both served from the files/ directory.
+        // Bare filenames previously slipped through as scheme-less URLs,
+        // which the client-side render path rejects (URI has no scheme),
+        // leaving displays permanently unresolved despite the GUI showing
+        // them as "resolved" (the raw broadcast string).
+        boolean hasScheme = raw.startsWith("//")
+                || raw.matches("^[A-Za-z][A-Za-z0-9+.-]*:.*");
+        if (raw.startsWith("/") || !hasScheme) {
             if (httpServer != null && httpServer.isRunning()) {
-                return "http://" + serverIp + ":" + httpServer.getPort() + raw;
+                String path = raw.startsWith("/") ? raw : "/" + raw;
+                return "http://" + serverIp + ":" + httpServer.getPort() + encodePath(path);
             }
             WebStreamerMod.LOGGER.warn("[Server] Source '{}' has local path '{}' but the HTTP server is not running, skipping", name, raw);
             return null;
         }
         return raw;
+    }
+
+    /**
+     * Percent-encode a URL path per segment (UTF-8). Local filenames with
+     * spaces or non-ASCII characters otherwise produce URLs that
+     * {@code URI.create} rejects on the client. The HTTP handler reads the
+     * decoded path via {@code URI.getPath()}, so encoding round-trips.
+     */
+    private static String encodePath(String path) {
+        StringBuilder out = new StringBuilder(path.length());
+        for (byte b : path.getBytes(java.nio.charset.StandardCharsets.UTF_8)) {
+            int c = b & 0xFF;
+            boolean unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~';
+            if (unreserved || c == '/') {
+                out.append((char) c);
+            } else {
+                out.append('%');
+                out.append(Character.forDigit((c >> 4) & 0xF, 16));
+                out.append(Character.forDigit(c & 0xF, 16));
+            }
+        }
+        return out.toString();
     }
 
     /**

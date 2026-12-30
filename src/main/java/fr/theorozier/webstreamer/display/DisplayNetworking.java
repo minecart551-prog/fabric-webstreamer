@@ -44,6 +44,7 @@ public class DisplayNetworking {
 	public static final Identifier DISPLAY_BLOCK_UPDATE_PACKET_ID = new Identifier("webstreamer:display_block_update");
 	public static final Identifier DISPLAY_PLAYBACK_STATE_PACKET_ID = new Identifier("webstreamer:display_playback_state");
 	public static final Identifier SERVER_SOURCES_BROADCAST_PACKET_ID = new Identifier("webstreamer:server_sources_broadcast");
+	public static final Identifier REQUEST_SERVER_SOURCES_PACKET_ID = new Identifier("webstreamer:request_server_sources");
 
 	// New protocol channels (additive — old packets still work)
 	public static final Identifier HANDSHAKE_PACKET_ID = new Identifier("webstreamer:handshake");
@@ -55,6 +56,13 @@ public class DisplayNetworking {
 
 	/** Client-side cache of server sources (name → URL list), populated by server broadcasts. */
 	private static volatile Map<String, List<String>> clientSourceCache = Map.of();
+
+	/** Whether at least one server-sources broadcast has been received this connection. */
+	private static volatile boolean clientSourceCacheReceived = false;
+
+	/** Last on-demand broadcast re-request time (throttle for {@link #requestServerSourcesThrottled()}). */
+	private static volatile long lastServerSourcesRequestNanos = 0;
+	private static final long SERVER_SOURCES_REQUEST_INTERVAL_NS = 10L * 1_000_000_000L;
 
 	// -----------------------------------------------------------------------
 	// Protocol negotiation state
@@ -140,11 +148,80 @@ public class DisplayNetworking {
      * The cache is populated by {@link #SERVER_SOURCES_BROADCAST_PACKET_ID} packets
      * sent by the server when sources.txt is loaded or reloaded.
      *
+     * <p>Lookup is exact first, then case-insensitive: sources.txt names are
+     * case-sensitive on the server, but a display configured with different
+     * casing (e.g. {@code CyberRepair} vs {@code cyberrepair}) should still
+     * resolve instead of staying permanently unresolved.</p>
+     *
      * @return The resolved URL list for this source, or {@code null} if not found.
      */
     @Environment(EnvType.CLIENT)
     public static List<String> resolveServerSource(String name) {
-        return clientSourceCache.get(name);
+        if (name == null) {
+            return null;
+        }
+        Map<String, List<String>> cache = clientSourceCache;
+        List<String> exact = cache.get(name.trim());
+        if (exact != null) {
+            return exact;
+        }
+        String wanted = name.trim();
+        for (Map.Entry<String, List<String>> entry : cache.entrySet()) {
+            if (entry.getKey().equalsIgnoreCase(wanted)) {
+                return entry.getValue();
+            }
+        }
+        return null;
+    }
+
+    /** Whether any server-sources broadcast has been received on this connection. */
+    @Environment(EnvType.CLIENT)
+    public static boolean hasReceivedServerSourcesCache() {
+        return clientSourceCacheReceived;
+    }
+
+    /** Whether the broadcast cache contains this name (case-insensitive). */
+    @Environment(EnvType.CLIENT)
+    public static boolean hasServerSourceName(String name) {
+        if (name == null) {
+            return false;
+        }
+        String wanted = name.trim();
+        for (String key : clientSourceCache.keySet()) {
+            if (key.equalsIgnoreCase(wanted)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Snapshot of source names currently in the broadcast cache (for status/debug text). */
+    @Environment(EnvType.CLIENT)
+    public static List<String> getKnownServerSourceNames() {
+        return new ArrayList<>(clientSourceCache.keySet());
+    }
+
+    /**
+     * Client-side only: ask the server to re-send its sources broadcast.
+     * Throttled to once per 10s globally; used when a display cannot resolve
+     * its source, so a JOIN broadcast that raced registration (or was sent
+     * while the HTTP file server was down, leaving empty lists) self-heals
+     * without a rejoin. Safe no-op when not connected.
+     */
+    @Environment(EnvType.CLIENT)
+    public static synchronized void requestServerSourcesThrottled() {
+        long now = System.nanoTime();
+        if (now - lastServerSourcesRequestNanos < SERVER_SOURCES_REQUEST_INTERVAL_NS) {
+            return;
+        }
+        lastServerSourcesRequestNanos = now;
+        try {
+            if (ClientPlayNetworking.canSend(REQUEST_SERVER_SOURCES_PACKET_ID)) {
+                ClientPlayNetworking.send(REQUEST_SERVER_SOURCES_PACKET_ID, PacketByteBufs.create());
+            }
+        } catch (Throwable ignored) {
+            // Not connected (yet) — the JOIN broadcast will populate the cache.
+        }
     }
 
     /**
@@ -167,6 +244,7 @@ public class DisplayNetworking {
             }
             client.executeSync(() -> {
                 clientSourceCache = Collections.unmodifiableMap(map);
+                clientSourceCacheReceived = true;
             });
         });
     }
@@ -223,6 +301,12 @@ public class DisplayNetworking {
         // Register handshake receiver — old clients that don't speak this channel
         // simply never send a packet here, so they stay in LEGACY state.
         ServerPlayNetworking.registerGlobalReceiver(HANDSHAKE_PACKET_ID, new HandshakeHandler());
+        // On-demand sources re-broadcast (client self-heal when its cache is
+        // missing/stale). Old clients never send this; old servers simply
+        // have no receiver and discard the packet.
+        ServerPlayNetworking.registerGlobalReceiver(REQUEST_SERVER_SOURCES_PACKET_ID,
+                (server, player, handler, buf, responseSender) ->
+                        server.executeSync(() -> sendSourcesBroadcast(player)));
     }
 
     private static class DisplayUpdateHandler implements ServerPlayNetworking.PlayChannelHandler {

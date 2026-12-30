@@ -136,8 +136,12 @@ public class DisplayLayerManager extends DisplayLayerMap<DisplayLayerNode.Key> {
         }
 
         String path = key.uri().getPath();
-        if (path != null) {
-            if (path.endsWith(".m3u8")) {
+        // Extension routing is case-insensitive: server files are often
+        // named e.g. POSTER.PNG, which previously fell through to the video
+        // layer and failed to decode as video.
+        String lowerPath = path != null ? path.toLowerCase(java.util.Locale.ROOT) : null;
+        if (lowerPath != null) {
+            if (lowerPath.endsWith(".m3u8")) {
                 if (!FFmpegLibrary.initializeFrameGrabber()) {
                     // FFmpeg is unavailable for this session (natives missing/corrupt).
                     // Fail like the cost limit does so creation gets blocked instead of
@@ -145,7 +149,7 @@ public class DisplayLayerManager extends DisplayLayerMap<DisplayLayerNode.Key> {
                     throw new OutOfLayerException();
                 }
                 return new DisplayLayerHls(key.uri(), this.res);
-            } else if (path.endsWith(".gif")) {
+            } else if (lowerPath.endsWith(".gif")) {
                 if (!FFmpegLibrary.initializeFrameGrabber()) {
                     throw new OutOfLayerException();
                 }
@@ -158,9 +162,9 @@ public class DisplayLayerManager extends DisplayLayerMap<DisplayLayerNode.Key> {
                     }
                 }
                 return new DisplayLayerGif(key.uri(), this.res, randomStart);
-            } else if (path.endsWith(".jpeg") || path.endsWith(".jpg") || path.endsWith(".bmp") || path.endsWith(".png")) {
+            } else if (lowerPath.endsWith(".jpeg") || lowerPath.endsWith(".jpg") || lowerPath.endsWith(".bmp") || lowerPath.endsWith(".png") || lowerPath.endsWith(".webp")) {
                 return new DisplayLayerImage(key.uri(), this.res);
-            } else if (path.endsWith(".svg")) {
+            } else if (lowerPath.endsWith(".svg")) {
                 return new DisplayLayerSVGMap(this.res);
             }
         }
