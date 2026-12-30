@@ -27,6 +27,9 @@ dependencies {
 
 	// Protobuf
 	implementation "com.google.protobuf:protobuf-java:3.25.3"
+	// XZ stream decoding for the pinned rustypipe-botguard .tar.xz archives
+	// provisioned at runtime by YtDlpProvisioner.
+	implementation "org.tukaani:xz:1.12"
 
 	include "io.lindstrom:m3u8-parser:${project.m3u8_parser_version}"
 	include "com.github.weisj:jsvg:${project.jsvg_parser}"
@@ -35,6 +38,7 @@ dependencies {
 	include "org.bytedeco:javacpp:${project.javacv_version}"
 	include "org.bytedeco:ffmpeg:6.0-${project.javacv_version}"
 	include "com.google.protobuf:protobuf-java:3.25.3"
+	include "org.tukaani:xz:1.12"
 }
 
 protobuf {

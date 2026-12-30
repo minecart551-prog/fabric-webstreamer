@@ -19,9 +19,13 @@ public class WebStreamerConfig {
     private static final String FILE_NAME = "config.properties";
     private static final String DEBUG_KEY = "debug";
     private static final String VISIBLE_UPLOAD_ONLY_KEY = "visible-upload-only";
+    private static final String YTDLP_ENABLED_KEY = "yt-dlp-enabled";
+    private static final String YTDLP_ARGS_KEY = "yt-dlp-args";
 
     private static volatile boolean debug = false;
     private static volatile boolean visibleUploadOnly = true;
+    private static volatile boolean ytDlpEnabled = true;
+    private static volatile String ytDlpArgs = "";
 
     private WebStreamerConfig() {
     }
@@ -40,16 +44,22 @@ public class WebStreamerConfig {
         }
         boolean dbg = false;
         boolean vup = true;
+        boolean ytDlp = true;
+        String ytDlpArgsValue = "";
         Properties props = new Properties();
         try (InputStream is = Files.newInputStream(file)) {
             props.load(is);
             dbg = Boolean.parseBoolean(props.getProperty(DEBUG_KEY, "false"));
             vup = Boolean.parseBoolean(props.getProperty(VISIBLE_UPLOAD_ONLY_KEY, "true"));
+            ytDlp = Boolean.parseBoolean(props.getProperty(YTDLP_ENABLED_KEY, "true"));
+            ytDlpArgsValue = props.getProperty(YTDLP_ARGS_KEY, "").trim();
         } catch (Exception e) {
             WebStreamerMod.LOGGER.warn("[Config] Failed to read config.properties, using defaults: {}", e.getMessage());
         }
         debug = dbg;
         visibleUploadOnly = vup;
+        ytDlpEnabled = ytDlp;
+        ytDlpArgs = ytDlpArgsValue;
     }
 
     /**
@@ -66,6 +76,21 @@ public class WebStreamerConfig {
      */
     public static boolean isVisibleUploadOnly() {
         return visibleUploadOnly;
+    }
+
+    /**
+     * Whether the auto-provisioned yt-dlp fallback may be used to resolve
+     * YouTube URLs when every Innertube client fails (e.g. botgate). Binaries
+     * are downloaded on first use into {@code webstreamer/binaries/};
+     * set to {@code false} to disable entirely.
+     */
+    public static boolean isYtDlpEnabled() {
+        return ytDlpEnabled;
+    }
+
+    /** Extra yt-dlp arguments ({@code yt-dlp-args}), whitespace-split, e.g. {@code --cookies-from-browser chrome}. */
+    public static String getYtDlpArgs() {
+        return ytDlpArgs;
     }
 
     /**
@@ -95,6 +120,8 @@ public class WebStreamerConfig {
             Properties defaults = new Properties();
             defaults.setProperty(DEBUG_KEY, "false");
             defaults.setProperty(VISIBLE_UPLOAD_ONLY_KEY, "true");
+            defaults.setProperty(YTDLP_ENABLED_KEY, "true");
+            defaults.setProperty(YTDLP_ARGS_KEY, "");
             try (OutputStream os = Files.newOutputStream(file)) {
                 defaults.store(os, "WebStreamer configuration");
             }

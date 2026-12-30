@@ -13,6 +13,7 @@ import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.CookieManager;
 import java.net.CookiePolicy;
 import java.net.URI;
@@ -20,6 +21,8 @@ import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -129,6 +132,18 @@ public class YoutubeClient {
 
     /** Cache: playlist ID → video IDs for playlist entries. */
     private final HashMap<String, List<String>> playlistCache = new HashMap<>();
+
+    // yt-dlp subprocess fallback (see fetchViaYtDlp). Binaries are
+    // auto-provisioned into webstreamer/binaries/ by YtDlpProvisioner.
+    private final YtDlpProvisioner ytDlpProvisioner = new YtDlpProvisioner();
+    /** Serializes rustypipe-botguard mints (they share one snapshot file). */
+    private final Object botGuardMintLock = new Object();
+    /** Sticky IPv4 mode: set when a botgate clears only with --force-ipv4. */
+    private volatile boolean ytDlpIpv4 = false;
+    /** Set when even IPv4 is bot-restricted, so we stop retrying that way. */
+    private volatile boolean ytDlpIpv4Only = false;
+    private static final long YTDLP_TIMEOUT_SECONDS = 120;
+    private static final int YTDLP_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
 
     private static final Pattern PLAYLIST_VIDEO_ID_PATTERN = Pattern.compile("\\\"playlistVideoRenderer\\\".*?\\\"videoId\\\"\\s*:\\s*\\\"([A-Za-z0-9_-]{11})\\\"", Pattern.DOTALL);
     private static final Pattern FALLBACK_VIDEO_ID_PATTERN = Pattern.compile("\\\"videoId\\\"\\s*:\\s*\\\"([A-Za-z0-9_-]{11})\\\"");
@@ -402,16 +417,385 @@ public class YoutubeClient {
             } catch (YoutubeException e) {
                 lastException = e;
                 if (e.getExceptionType() == YoutubeExceptionType.VIDEO_NOT_FOUND ||
-                    e.getExceptionType() == YoutubeExceptionType.INVALID_VIDEO_ID ||
-                    e.getExceptionType() == YoutubeExceptionType.NO_STREAMS) {
-                    // These are definitive failures, don't try other clients.
+                    e.getExceptionType() == YoutubeExceptionType.INVALID_VIDEO_ID) {
+                    // These are definitive failures for every client, don't
+                    // try others. NO_STREAMS is NOT definitive: format
+                    // availability differs per client, so keep trying
+                    // fallbacks (including the yt-dlp subprocess below).
                     throw e;
                 }
                 WebStreamerConfig.debugWarn("YouTube client {} failed for {}: {}",
                         ic.clientName, videoId, e.getMessage());
             }
         }
+        // Every Innertube client failed (typically the IP botgate): delegate
+        // to the auto-provisioned yt-dlp subprocess when available.
+        if (lastException != null
+                && lastException.getExceptionType() != YoutubeExceptionType.VIDEO_NOT_FOUND
+                && lastException.getExceptionType() != YoutubeExceptionType.INVALID_VIDEO_ID) {
+            Playlist viaYtDlp = this.fetchViaYtDlp(videoId);
+            if (viaYtDlp != null) {
+                return viaYtDlp;
+            }
+        }
         throw lastException;
+    }
+
+    // -------------------------------------------------------------------------
+    // yt-dlp subprocess fallback (auto-provisioned binaries)
+    //
+    // When every Innertube client fails (typically YouTube's IP botgate),
+    // delegate extraction to yt-dlp, provisioned + verified at runtime by
+    // YtDlpProvisioner (same pattern as WATERMeDIA): hermetic -J run, retry
+    // with a BotGuard po_token bound to a fresh visitorData on botgate
+    // errors (minted by the pinned rustypipe-botguard binary), and a final
+    // --force-ipv4 retry (YouTube flags whole IPv6 blocks as bots).
+    // -------------------------------------------------------------------------
+
+    private Playlist fetchViaYtDlp(String videoId) {
+        if (!WebStreamerConfig.isYtDlpEnabled()) {
+            return null;
+        }
+        if (videoId == null || !videoId.matches("[A-Za-z0-9_-]+")) {
+            return null;
+        }
+        Path exe;
+        try {
+            exe = this.ytDlpProvisioner.ytDlpExecutable();
+        } catch (Exception e) {
+            WebStreamerConfig.debugWarn("yt-dlp provisioning failed for {}: {}", videoId, e.getMessage());
+            return null;
+        }
+
+        List<String> baseArgs = new ArrayList<>();
+        if (this.ytDlpIpv4) {
+            baseArgs.add("--force-ipv4");
+        }
+        try {
+            Path deno = this.ytDlpProvisioner.denoExecutable();
+            baseArgs.add("--js-runtimes");
+            baseArgs.add("deno:" + deno);
+        } catch (Exception e) {
+            WebStreamerConfig.debugWarn("Deno unavailable, running yt-dlp without JS runtime: {}", e.getMessage());
+        }
+        String extraConfigArgs = WebStreamerConfig.getYtDlpArgs();
+        if (extraConfigArgs != null && !extraConfigArgs.isBlank()) {
+            baseArgs.addAll(List.of(extraConfigArgs.trim().split("\\s+")));
+        }
+
+        JsonObject info;
+        try {
+            info = this.runYtDlp(exe, baseArgs, videoId);
+        } catch (IOException e) {
+            if (isBotRestricted(e)) {
+                info = this.retryWithPoToken(exe, baseArgs, videoId);
+                if (info == null) {
+                    return null;
+                }
+            } else {
+                WebStreamerConfig.debugWarn("yt-dlp fallback failed for {}: {}", videoId, e.getMessage());
+                return null;
+            }
+        }
+        return this.playlistFromYtDlp(videoId, info);
+    }
+
+    /**
+     * Retry with a BotGuard po_token bound to a fresh visitorData (the
+     * web-family GVS contexts), mirroring WATERMeDIA. Note the deliberate
+     * deviation from their args: no {@code player_skip=webpage,configs} —
+     * that drops the muxed itag 18 format, which our single-input player
+     * needs (verified empirically; their player takes separate audio/video).
+     */
+    private JsonObject retryWithPoToken(Path exe, List<String> baseArgs, String videoId) {
+        WebStreamerMod.LOGGER.warn("[YouTube] Bot check hit for {}; retrying with a BotGuard po_token", videoId);
+        String visitorData;
+        String token;
+        try {
+            visitorData = this.fetchVisitorData();
+            token = this.mintPoToken(visitorData);
+        } catch (Exception e) {
+            WebStreamerConfig.debugWarn("BotGuard po_token mint failed for {}: {}", videoId, e.getMessage());
+            return null;
+        }
+        List<String> args = new ArrayList<>(baseArgs);
+        args.add("--extractor-args");
+        args.add("youtube:po_token=web.gvs+" + token
+                + ",web_safari.gvs+" + token
+                + ",mweb.gvs+" + token
+                + ",tv.gvs+" + token
+                + ";visitor_data=" + visitorData);
+        try {
+            return this.runYtDlp(exe, args, videoId);
+        } catch (IOException e) {
+            if (!isBotRestricted(e)) {
+                WebStreamerConfig.debugWarn("yt-dlp po_token retry failed for {}: {}", videoId, e.getMessage());
+                return null;
+            }
+            boolean overIpv4 = args.contains("--force-ipv4");
+            if (overIpv4) {
+                // Restricted even over IPv4: IPv4 is not the way out here.
+                this.ytDlpIpv4 = false;
+                return null;
+            }
+            if (this.ytDlpIpv4Only) {
+                return null;
+            }
+            args.add("--force-ipv4");
+            try {
+                JsonObject info = this.runYtDlp(exe, args, videoId);
+                this.ytDlpIpv4 = true;
+                WebStreamerMod.LOGGER.warn("[YouTube] YouTube refuses this network over IPv6, resolving over IPv4...");
+                return info;
+            } catch (IOException failed) {
+                if (isBotRestricted(failed)) {
+                    this.ytDlpIpv4Only = true;
+                }
+                WebStreamerConfig.debugWarn("yt-dlp IPv4 retry failed for {}: {}", videoId, failed.getMessage());
+                return null;
+            }
+        }
+    }
+
+    private JsonObject runYtDlp(Path exe, List<String> extraArgs, String videoId) throws IOException {
+        List<String> command = new ArrayList<>();
+        command.add(exe.toString());
+        command.add("-J");
+        command.add("--no-warnings");
+        command.add("--ignore-config"); // hermetic: user yt-dlp.conf never applies
+        try {
+            command.add("--cache-dir");
+            command.add(this.ytDlpProvisioner.ytDlpCacheDir().toString());
+        } catch (IOException ignored) {
+            // Cache dir is an optimization; yt-dlp works without it.
+        }
+        command.add("--socket-timeout");
+        command.add("15");
+        command.add("--retries");
+        command.add("3");
+        command.add("--no-playlist");
+        command.addAll(extraArgs);
+        command.add("https://www.youtube.com/watch?v=" + videoId);
+
+        String stdout = runCapture(command, YTDLP_TIMEOUT_SECONDS, YTDLP_MAX_OUTPUT_BYTES);
+        JsonObject info = this.gson.fromJson(stdout, JsonObject.class);
+        if (info == null) {
+            throw new IOException("yt-dlp returned no JSON for " + videoId);
+        }
+        return info;
+    }
+
+    /** Fresh visitorData from YouTube's visitor_id endpoint (WEB client). */
+    private String fetchVisitorData() throws IOException, InterruptedException {
+        String version = "2.20250601.01.00";
+        String body = "{\"context\":{\"client\":{\"clientName\":\"WEB\",\"clientVersion\":\""
+                + version + "\",\"hl\":\"en\",\"gl\":\"US\"}}}";
+        HttpRequest request = HttpRequest.newBuilder(
+                        URI.create("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false"))
+                .POST(HttpRequest.BodyPublishers.ofString(body))
+                .header("Content-Type", "application/json")
+                .header("User-Agent", WEB_USER_AGENT)
+                .header("X-YouTube-Client-Name", "1")
+                .header("X-YouTube-Client-Version", version)
+                .timeout(Duration.ofSeconds(15))
+                .build();
+        HttpResponse<String> response = this.httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() != 200) {
+            throw new IOException("visitor_id endpoint returned HTTP " + response.statusCode());
+        }
+        JsonObject json = this.gson.fromJson(response.body(), JsonObject.class);
+        JsonObject rc = json != null ? getObj(json, "responseContext") : null;
+        String vd = rc != null ? getString(rc, "visitorData") : null;
+        if (vd == null || vd.isBlank()) {
+            throw new IOException("visitor_id endpoint answer without visitorData");
+        }
+        return vd;
+    }
+
+    /** Mint a po_token for the visitorData with rustypipe-botguard (serialized; shared snapshot). */
+    private String mintPoToken(String visitorData) throws IOException, InterruptedException {
+        Path exe = this.ytDlpProvisioner.botGuardExecutable();
+        Path snapshot = this.ytDlpProvisioner.botGuardSnapshot(exe);
+        String stdout;
+        synchronized (this.botGuardMintLock) {
+            stdout = runCapture(
+                    List.of(exe.toString(), "--snapshot-file", snapshot.toString(), "--", visitorData),
+                    60, 64 * 1024);
+        }
+        for (String line : stdout.split("\\R")) {
+            if (!line.isBlank()) {
+                String token = line.trim().split("\\s+")[0];
+                if (!token.isEmpty()) {
+                    return token;
+                }
+            }
+        }
+        throw new IOException("rustypipe-botguard produced no token");
+    }
+
+    private static boolean isBotRestricted(IOException e) {
+        String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase(java.util.Locale.ROOT);
+        return msg.contains("not a bot") || msg.contains("sign in to confirm") || msg.contains("po_token");
+    }
+
+    /**
+     * Map yt-dlp JSON to a Playlist: best muxed (audio+video) format ≤720p
+     * first (single-input playable), else best HLS rendition ≤1080p, else
+     * the top-level url.
+     */
+    private Playlist playlistFromYtDlp(String videoId, JsonObject info) {
+        try {
+            JsonArray formats = getArr(info, "formats");
+            String bestMuxedUrl = null;
+            int bestMuxedLabel = -1;
+            String bestHlsUrl = null;
+            int bestHlsHeight = -1;
+            if (formats != null) {
+                for (JsonElement el : formats) {
+                    if (!el.isJsonObject()) {
+                        continue;
+                    }
+                    JsonObject f = el.getAsJsonObject();
+                    String url = getString(f, "url");
+                    if (url == null || url.isBlank()) {
+                        continue;
+                    }
+                    String protocol = getString(f, "protocol");
+                    String vcodec = getString(f, "vcodec");
+                    String acodec = getString(f, "acodec");
+                    int width = getInt(f, "width");
+                    int height = getInt(f, "height");
+                    boolean hasVideo = vcodec != null && !vcodec.equals("none");
+                    boolean hasAudio = acodec != null && !acodec.equals("none");
+                    int labelHeight = width > 0 && height > 0 ? Math.min(width, height) : height;
+                    if (protocol != null && protocol.contains("m3u8")) {
+                        if (labelHeight > 0 && labelHeight <= 1080 && labelHeight > bestHlsHeight) {
+                            bestHlsHeight = labelHeight;
+                            bestHlsUrl = url;
+                        }
+                    } else if (hasVideo && hasAudio && labelHeight > 0 && labelHeight <= 720
+                            && labelHeight > bestMuxedLabel) {
+                        bestMuxedLabel = labelHeight;
+                        bestMuxedUrl = url;
+                    }
+                }
+            }
+            Playlist playlist = new Playlist(videoId);
+            if (bestMuxedUrl != null) {
+                String label = bestMuxedLabel + "p";
+                playlist.addQuality(new PlaylistQuality(label, new URI(bestMuxedUrl)));
+                WebStreamerMod.LOGGER.info("[YouTube] Resolved {} via yt-dlp fallback ({})", videoId, label);
+                return playlist;
+            }
+            if (bestHlsUrl != null) {
+                playlist.addQuality(new PlaylistQuality("hls", new URI(bestHlsUrl)));
+                WebStreamerMod.LOGGER.info("[YouTube] Resolved {} via yt-dlp fallback (hls)", videoId);
+                return playlist;
+            }
+            String topUrl = getString(info, "url");
+            if (topUrl != null && !topUrl.isBlank()) {
+                int height = getInt(info, "height");
+                int width = getInt(info, "width");
+                int labelHeight = width > 0 && height > 0 ? Math.min(width, height) : height;
+                String label = labelHeight > 0 ? labelHeight + "p" : "360p";
+                playlist.addQuality(new PlaylistQuality(label, new URI(topUrl)));
+                WebStreamerMod.LOGGER.info("[YouTube] Resolved {} via yt-dlp fallback ({})", videoId, label);
+                return playlist;
+            }
+            WebStreamerConfig.debugWarn("yt-dlp returned no usable muxed/HLS format for {}", videoId);
+            return null;
+        } catch (Exception e) {
+            WebStreamerConfig.debugWarn("yt-dlp fallback parse failed for {}: {}", videoId, e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Run a subprocess capturing stdout (capped) and the tail of stderr
+     * without pipe deadlock. Returns stdout on exit 0; otherwise throws
+     * IOException carrying the last stderr lines (botgate detection needs
+     * yt-dlp's error text).
+     */
+    private static String runCapture(List<String> command, long timeoutSeconds, int maxStdoutBytes)
+            throws IOException {
+        Process process;
+        try {
+            process = new ProcessBuilder(command).start();
+        } catch (Exception e) {
+            throw new IOException("Could not start " + command.get(0) + ": " + e.getMessage(), e);
+        }
+        java.io.ByteArrayOutputStream stdoutBytes = new java.io.ByteArrayOutputStream();
+        StringBuilder stderr = new StringBuilder();
+        Thread stdoutReader = new Thread(() -> {
+            try (InputStream in = process.getInputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    synchronized (stdoutBytes) {
+                        int room = maxStdoutBytes - stdoutBytes.size();
+                        if (room > 0) {
+                            stdoutBytes.write(buf, 0, Math.min(n, room));
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }, "webstreamer-subprocess-stdout");
+        Thread stderrReader = new Thread(() -> {
+            try (InputStream in = process.getErrorStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    synchronized (stderr) {
+                        stderr.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                        if (stderr.length() > 16384) {
+                            stderr.delete(0, stderr.length() - 16384);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }, "webstreamer-subprocess-stderr");
+        stdoutReader.setDaemon(true);
+        stderrReader.setDaemon(true);
+        stdoutReader.start();
+        stderrReader.start();
+        try {
+            if (!process.waitFor(timeoutSeconds, java.util.concurrent.TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                throw new IOException("Timed out after " + timeoutSeconds + "s running "
+                        + command.get(0) + ": " + lastLines(stderrText(stderr), 3));
+            }
+            stdoutReader.join(2000);
+            stderrReader.join(1000);
+            int exit = process.exitValue();
+            if (exit != 0) {
+                throw new IOException("Exit code " + exit + " running " + command.get(0)
+                        + ": " + lastLines(stderrText(stderr), 4));
+            }
+        } catch (InterruptedException e) {
+            process.destroyForcibly();
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted running " + command.get(0), e);
+        }
+        synchronized (stdoutBytes) {
+            return stdoutBytes.toString(StandardCharsets.UTF_8);
+        }
+    }
+
+    private static String stderrText(StringBuilder stderr) {
+        synchronized (stderr) {
+            return stderr.toString();
+        }
+    }
+
+    private static String lastLines(String text, int count) {
+        if (text == null || text.isBlank()) {
+            return "(no stderr)";
+        }
+        String[] lines = text.strip().split("\\R");
+        int from = Math.max(0, lines.length - count);
+        return String.join(" | ", java.util.Arrays.copyOfRange(lines, from, lines.length));
     }
 
     private Playlist fetchPlaylistWithClient(String videoId, InnertubeClient ic)
